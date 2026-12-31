@@ -114,14 +114,152 @@ type ComposerPersistState =
   | { capturedState: ComposerDraftStoreState }
   | PersistedComposerDraftStoreState;
 
+// A pasted image is hundreds of KB of base64, and drafts are saved after every
+// typing pause. Each image is written once under its own key, so a save writes
+// only the drafts; the drafts value keeps the attachment with an empty `dataUrl`.
+const COMPOSER_DRAFT_IMAGE_KEY_PREFIX = `${COMPOSER_DRAFT_STORAGE_KEY}:image:`;
+const composerBaseStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> =
+  typeof localStorage !== "undefined"
+    ? localStorage
+    : (createMemoryStorage() as Pick<Storage, "getItem" | "setItem" | "removeItem">);
+/** Image data URLs this window wrote or read, by attachment ID. */
+const storedComposerImages = new Map<string, string>();
+/** Images the drafts value being written names. */
+let referencedComposerImages = new Set<string>();
+/**
+ * The drafts value this window last wrote or read. Windows share storage and
+ * each writes its own drafts; when another window wrote since, it may have
+ * removed images this one still shows, so they are written again.
+ */
+let lastComposerDraftsValue: string | null = null;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function storeComposerImagesApart(state: PersistedComposerDraftStoreState) {
+  if (composerBaseStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) !== lastComposerDraftsValue) {
+    storedComposerImages.clear();
+  }
+  const referenced = new Set<string>();
+  // Values in older shapes pass through unchanged.
+  if (!isRecord(state.draftsByThreadKey)) {
+    referencedComposerImages = referenced;
+    return state;
+  }
+  const draftsByThreadKey: Record<string, PersistedComposerThreadDraftState> = {};
+  for (const [threadKey, draft] of Object.entries(state.draftsByThreadKey)) {
+    if (!Array.isArray(draft.attachments) || draft.attachments.length === 0) {
+      draftsByThreadKey[threadKey] = draft;
+      continue;
+    }
+    const attachments: Array<PersistedComposerImageAttachment> = [];
+    for (const attachment of draft.attachments) {
+      if (attachment.dataUrl.length === 0) {
+        attachments.push(attachment);
+        continue;
+      }
+      if (storedComposerImages.get(attachment.id) !== attachment.dataUrl) {
+        try {
+          composerBaseStorage.setItem(
+            `${COMPOSER_DRAFT_IMAGE_KEY_PREFIX}${attachment.id}`,
+            attachment.dataUrl,
+          );
+          storedComposerImages.set(attachment.id, attachment.dataUrl);
+        } catch {
+          // Over quota: the drafts value omits it, so it reads as not persisted.
+          continue;
+        }
+      }
+      referenced.add(attachment.id);
+      attachments.push({ ...attachment, dataUrl: "" });
+    }
+    draftsByThreadKey[threadKey] = { ...draft, attachments };
+  }
+  referencedComposerImages = referenced;
+  return { ...state, draftsByThreadKey };
+}
+
+/** Removes images the drafts value no longer names; also sweeps ones left by a closed window. */
+function removeUnreferencedComposerImages(sweepStorage: boolean): void {
+  for (const id of storedComposerImages.keys()) {
+    if (referencedComposerImages.has(id)) continue;
+    storedComposerImages.delete(id);
+    try {
+      composerBaseStorage.removeItem(`${COMPOSER_DRAFT_IMAGE_KEY_PREFIX}${id}`);
+    } catch {
+      // Left for the next sweep.
+    }
+  }
+  if (!sweepStorage || typeof localStorage === "undefined") return;
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+      const key = localStorage.key(index);
+      if (
+        key?.startsWith(COMPOSER_DRAFT_IMAGE_KEY_PREFIX) &&
+        !referencedComposerImages.has(key.slice(COMPOSER_DRAFT_IMAGE_KEY_PREFIX.length))
+      ) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Left for the next load.
+  }
+}
+
+/** Puts each attachment's image back from its key, dropping any whose image is gone. */
+function restoreComposerImages(value: unknown): void {
+  const drafts = isRecord(value) && isRecord(value.state) ? value.state.draftsByThreadKey : null;
+  const referenced = new Set<string>();
+  // What storage holds now, not what this window wrote earlier.
+  storedComposerImages.clear();
+  if (isRecord(drafts)) {
+    for (const draft of Object.values(drafts)) {
+      if (!isRecord(draft) || !Array.isArray(draft.attachments)) continue;
+      draft.attachments = draft.attachments.flatMap((attachment: unknown) => {
+        if (!isRecord(attachment) || typeof attachment.id !== "string") return [attachment];
+        if (attachment.dataUrl !== "") {
+          referenced.add(attachment.id);
+          return [attachment];
+        }
+        const dataUrl = composerBaseStorage.getItem(
+          `${COMPOSER_DRAFT_IMAGE_KEY_PREFIX}${attachment.id}`,
+        );
+        if (dataUrl === null) return [];
+        storedComposerImages.set(attachment.id, dataUrl);
+        referenced.add(attachment.id);
+        return [{ ...attachment, dataUrl }];
+      });
+    }
+  }
+  referencedComposerImages = referenced;
+  removeUnreferencedComposerImages(true);
+}
+
+const composerDraftsValueStorage = {
+  getItem: (name: string) => composerBaseStorage.getItem(name),
+  setItem: (name: string, value: string) => {
+    composerBaseStorage.setItem(name, value);
+    lastComposerDraftsValue = value;
+    // Only once the value naming the remaining images is stored.
+    removeUnreferencedComposerImages(false);
+  },
+  removeItem: (name: string) => {
+    composerBaseStorage.removeItem(name);
+    lastComposerDraftsValue = null;
+    referencedComposerImages = new Set();
+    removeUnreferencedComposerImages(true);
+  },
+};
+
 const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPersistState>>(
-  typeof localStorage !== "undefined" ? localStorage : createMemoryStorage(),
+  composerDraftsValueStorage,
   (value) =>
     JSON.stringify({
-      state:
+      state: storeComposerImagesApart(
         "capturedState" in value.state
           ? partializeComposerDraftStoreState(value.state.capturedState)
           : value.state,
+      ),
       version: value.version,
     }),
   COMPOSER_PERSIST_DEBOUNCE_MS,
@@ -133,7 +271,10 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
     if (typeof raw !== "string") {
       return null;
     }
-    return JSON.parse(raw) as StorageValue<ComposerPersistState>;
+    const value = JSON.parse(raw) as StorageValue<ComposerPersistState>;
+    restoreComposerImages(value);
+    lastComposerDraftsValue = raw;
+    return value;
   },
   setItem: (name, value) => composerDebouncedStorage.setItem(name, value),
   removeItem: (name) => composerDebouncedStorage.removeItem(name),
