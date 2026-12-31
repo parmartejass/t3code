@@ -142,7 +142,7 @@ interface RegisterDeviceInput extends DeviceRegistrationInput {
   readonly preferencesOverride?: Partial<Preferences>;
 }
 
-export function mergeAgentAwarenessRegistrationPreferences(
+function mergeAgentAwarenessRegistrationPreferences(
   stored: Preferences,
   override: Partial<Preferences> | undefined,
 ): Preferences {
@@ -167,7 +167,7 @@ function canRegisterPushNotifications(): boolean {
   return Platform.OS === "ios" || Platform.OS === "android";
 }
 
-export function shouldRegisterAgentAwarenessDeviceForProvider(
+function shouldRegisterAgentAwarenessDeviceForProvider(
   previousIdentity: string | null,
   identity: string | undefined,
 ): boolean {
@@ -1037,7 +1037,7 @@ function scheduleActiveLiveActivityRegistrationRetry(): void {
   }, REMOTE_ACTIVITY_REGISTRATION_RETRY_MS);
 }
 
-export const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
+const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
   "remoteRegistration.refreshActiveLiveActivityRemoteRegistration",
 )(function* (): Effect.fn.Return<void, never, ManagedRelay.ManagedRelayClient> {
   if (!canRegisterRemoteLiveActivities() || !relayTokenProvider) {

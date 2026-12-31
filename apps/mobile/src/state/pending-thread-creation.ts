@@ -93,7 +93,7 @@ export function clearPendingThreadCreationOutcome(threadKey: string): void {
  * the turn, so the thread shell and an empty detail arrive seconds ahead of the
  * prompt.
  */
-export function isPendingThreadCreationVisible(input: {
+function isPendingThreadCreationVisible(input: {
   readonly creationMessageId: string;
   readonly loadedMessageIds: ReadonlyArray<string> | null;
 }): boolean {

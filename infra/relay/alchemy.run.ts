@@ -61,5 +61,5 @@ export default Alchemy.Stack(
       clientTracingDataset: observability.traces.name,
       clientTracingToken: observability.clientIngestToken.token,
     };
-  }).pipe(Effect.provide(RelayWorker.layer)),
+  }).pipe(Effect.provide(RelayWorker.default)),
 );
