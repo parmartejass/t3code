@@ -42,6 +42,8 @@ const COMMAND_OUTPUT_FRAME_INTERVAL_MS = 100;
 const COMMAND_OUTPUT_REPLACE_INTERVAL_MS = 500;
 /** Raw text a subscriber may accumulate before it is sent the tail instead. */
 const COMMAND_OUTPUT_MAX_APPEND_CHARS = 16 * 1024;
+/** Raw text a command may hold before it is applied to its tail unread. */
+const COMMAND_OUTPUT_MAX_UNAPPLIED_CHARS = TERMINAL_OUTPUT_TAIL_CHARS;
 /** Running commands tracked at once; the least recently written is dropped beyond this. */
 const MAX_LIVE_COMMANDS = 64;
 /** Finished tails kept for a settle that reports no output of its own (an interrupt). */
@@ -136,17 +138,38 @@ function setBounded<V>(
   onEvict?.(oldest);
 }
 
+/**
+ * A running command's tail, and output not yet applied to it. Each apply costs
+ * about as much as the whole bounded tail, and providers send a chunk per printed
+ * line, so output waits until the tail is read or enough arrives. Where batching
+ * changes the tail (lines longer than a quarter of it, redrawn by cursor moves),
+ * the coalesced appends viewers apply already did.
+ */
+interface LiveTail {
+  output: TerminalOutputState;
+  unapplied: string;
+}
+
+function appliedTail(tail: LiveTail): TerminalOutputState {
+  if (tail.unapplied.length > 0) {
+    tail.output = appendTerminalOutput(tail.output, tail.unapplied);
+    tail.unapplied = "";
+  }
+  return tail.output;
+}
+
 export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  // Insertion order doubles as recency: every write re-inserts its entry.
-  const tails = new Map<string, TerminalOutputState>();
+  // Insertion order doubles as recency: a write re-inserts its entry unless it is the newest.
+  const tails = new Map<string, LiveTail>();
+  let newestTailKey: string | undefined;
   const finished = new Map<string, TerminalOutputState>();
   const subscribers = new Map<string, Set<Subscriber>>();
 
-  const wakeAll = (key: string, chunk: string) =>
+  const wakeAll = (keySubscribers: ReadonlySet<Subscriber>, chunk: string) =>
     Effect.forEach(
-      subscribers.get(key) ?? [],
+      keySubscribers,
       (subscriber) => {
         if (!subscriber.needsReplace) {
           subscriber.pendingAppend += chunk;
@@ -161,19 +184,30 @@ export const make = Effect.gen(function* () {
       { discard: true },
     );
 
-  const append: CommandOutputHubShape["append"] = ({ chunk, ...target }) =>
+  const resyncEvicted = (oldest: string) => {
+    // Its viewers no longer share the hub's state; resync them on the next frame.
+    for (const subscriber of subscribers.get(oldest) ?? []) {
+      subscriber.needsReplace = true;
+      subscriber.pendingAppend = "";
+    }
+  };
+
+  // Called for every provider chunk, usually with nobody watching the row.
+  const append: CommandOutputHubShape["append"] = (input) =>
     Effect.suspend(() => {
+      const { chunk } = input;
       if (chunk.length === 0) return Effect.void;
-      const key = commandKey(target);
-      const tail = appendTerminalOutput(tails.get(key) ?? EMPTY_TERMINAL_OUTPUT, chunk);
-      setBounded(tails, key, tail, MAX_LIVE_COMMANDS, (oldest) => {
-        // Its viewers no longer share the hub's state; resync them on the next frame.
-        for (const subscriber of subscribers.get(oldest) ?? []) {
-          subscriber.needsReplace = true;
-          subscriber.pendingAppend = "";
-        }
-      });
-      return wakeAll(key, chunk);
+      const key = commandKey(input);
+      let tail = tails.get(key);
+      if (tail === undefined || key !== newestTailKey) {
+        tail ??= { output: EMPTY_TERMINAL_OUTPUT, unapplied: "" };
+        setBounded(tails, key, tail, MAX_LIVE_COMMANDS, resyncEvicted);
+        newestTailKey = key;
+      }
+      tail.unapplied += chunk;
+      if (tail.unapplied.length > COMMAND_OUTPUT_MAX_UNAPPLIED_CHARS) appliedTail(tail);
+      const keySubscribers = subscribers.get(key);
+      return keySubscribers === undefined ? Effect.void : wakeAll(keySubscribers, chunk);
     });
 
   const finish: CommandOutputHubShape["finish"] = (target) =>
@@ -182,7 +216,7 @@ export const make = Effect.gen(function* () {
       const tail = tails.get(key);
       if (tail === undefined) return;
       tails.delete(key);
-      setBounded(finished, key, tail, MAX_FINISHED_COMMANDS);
+      setBounded(finished, key, appliedTail(tail), MAX_FINISHED_COMMANDS);
     });
 
   const subscribe: CommandOutputHubShape["subscribe"] = (target) =>
@@ -281,7 +315,8 @@ export const make = Effect.gen(function* () {
           lastFrameAt = yield* Clock.currentTimeMillis;
           throttle = COMMAND_OUTPUT_FRAME_INTERVAL_MS;
           // A finished tail still shows until the settled item arrives.
-          const tail = tails.get(key) ?? finished.get(key);
+          const live = tails.get(key);
+          const tail = live === undefined ? finished.get(key) : appliedTail(live);
           if (settled !== undefined) {
             if (settled.output === undefined && tail !== undefined) {
               return {

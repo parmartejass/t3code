@@ -69,16 +69,29 @@ function sgr(pen: string): string {
   return pen === "" ? `${ESC}[0m` : `${ESC}[0;${pen}m`;
 }
 
-// Lengths of lines already measured. Lines are never mutated once a feed ends.
+// Lengths of lines with many runs. Lines are never mutated once a feed ends.
+// Shorter lines are summed directly: that is cheaper than a weak lookup, and
+// spares the garbage collector a weak entry per printed line.
 const lineLengths = new WeakMap<Line, number>();
+const MEASURED_LINE_RUNS = 16;
 
 function lineLength(line: Line): number {
+  if (line.length <= MEASURED_LINE_RUNS) {
+    let length = 0;
+    for (const run of line) length += run.text.length;
+    return length;
+  }
   const cached = lineLengths.get(line);
   if (cached !== undefined) return cached;
   let length = 0;
   for (const run of line) length += run.text.length;
   lineLengths.set(line, length);
   return length;
+}
+
+/** Records the length of a line its feed changed in place. */
+function setLineLength(line: Line, length: number): void {
+  if (line.length > MEASURED_LINE_RUNS) lineLengths.set(line, length);
 }
 
 // Past this many style changes, a line's oldest runs lose their style. Rendering
@@ -328,8 +341,8 @@ class Terminal {
   /** Output was discarded on purpose (scrollback cleared or window over budget). */
   dropped = false;
   readonly maxChars: number;
-  /** Lines created during this feed, which it may extend in place. */
-  private readonly owned = new WeakSet<Line>();
+  /** Lines created during this feed, which it may extend in place. Dropped with the feed. */
+  private readonly owned = new Set<Line>();
 
   constructor(screen: TerminalScreen, maxChars: number) {
     this.maxChars = maxChars;
@@ -347,7 +360,7 @@ class Terminal {
     if (this.col === length && this.owned.has(line)) {
       // Printing at the end of a line this feed already copied: extend it in place.
       pushRun(line as Array<Run>, { pen: this.pen, text });
-      lineLengths.set(line, length + text.length);
+      setLineLength(line, length + text.length);
     } else {
       line = writeLine(line, this.col, text, this.pen);
       this.owned.add(line);
@@ -386,7 +399,7 @@ class Terminal {
         this.saved = { ...this.saved, col: Math.max(0, this.saved.col - removed) };
       }
     }
-    lineLengths.set(line, current);
+    setLineLength(line, current);
     this.lines[this.row] = line;
   }
 
@@ -619,15 +632,28 @@ export function appendTerminalOutput(
   }
   if (terminal.dropped) truncated = true;
   const settled = terminalOutputTail(terminal.settled, maxChars);
-  const window = terminal.lines.map(serializeLine).join("\n");
-  const tail = terminalOutputTail(settled.text + window, maxChars);
+  const { lines } = terminal;
+  if (!truncated && !settled.truncated) {
+    // Whether the text below gets cut, without building it.
+    let shownChars = settled.text.length + lines.length - 1;
+    for (const line of lines) shownChars += serializeLine(line).length;
+    truncated = shownChars > maxChars;
+  }
+  let text: string | undefined;
   return {
-    text: tail.text,
-    truncated: truncated || settled.truncated || tail.truncated,
+    // Built on first read: the hub applies output that nobody may be viewing.
+    get text() {
+      text ??= terminalOutputTail(
+        settled.text + lines.map(serializeLine).join("\n"),
+        maxChars,
+      ).text;
+      return text;
+    },
+    truncated: truncated || settled.truncated,
     pending,
     screen: {
       settled: settled.text,
-      lines: terminal.lines,
+      lines,
       row: terminal.row,
       col: terminal.col,
       pen: terminal.pen,

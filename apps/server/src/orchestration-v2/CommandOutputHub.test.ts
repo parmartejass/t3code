@@ -343,6 +343,56 @@ layer("CommandOutputHub", (it) => {
     ),
   );
 
+  it.effect("a late viewer gets the tail of every chunk, past what the hub holds unread", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hub = yield* CommandOutputHub.CommandOutputHub;
+        const threadId = yield* seedThread;
+        yield* writeCommandItem(threadId, { status: "running" });
+        // A test runner printing a line at a time, with colour and a progress redraw,
+        // well past the tail size, as no one watches.
+        const chunks = Array.from({ length: 6_000 }, (_, index) =>
+          index % 50 === 0
+            ? `\rprogress ${index / 60}%`
+            : `\n\u001b[32m✓\u001b[0m test ${index} passes in ${index % 97}ms`,
+        );
+        for (const chunk of chunks) yield* hub.append({ threadId, itemId: ITEM_ID, chunk });
+        const frames = yield* subscribeFrames(threadId);
+        const first = yield* takeFrame(frames);
+        const watched = chunks.reduce(
+          (state, chunk) => appendTerminalOutput(state, chunk),
+          EMPTY_TERMINAL_OUTPUT,
+        );
+        assert.isTrue(watched.truncated);
+        assert.equal(applyFrame(EMPTY_TERMINAL_OUTPUT, first).text, watched.text);
+        assert.equal(first.truncated, watched.truncated);
+      }),
+    ),
+  );
+
+  it.effect("an interrupted command no one watched still shows all it printed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const hub = yield* CommandOutputHub.CommandOutputHub;
+        const threadId = yield* seedThread;
+        yield* writeCommandItem(threadId, { status: "running" });
+        yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "starting\n" });
+        yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "listening on :3000" });
+        yield* hub.append({ threadId, itemId: ITEM_ID, chunk: "\n^C\n" });
+        yield* hub.finish({ threadId, itemId: ITEM_ID });
+        yield* writeCommandItem(threadId, { status: "interrupted" });
+        const frames = yield* subscribeFrames(threadId);
+        const final = yield* takeFrame(frames);
+        assert.deepEqual(final, {
+          kind: "replace",
+          text: "starting\nlistening on :3000\n^C\n",
+          truncated: false,
+          running: false,
+        });
+      }),
+    ),
+  );
+
   it.effect("an interrupted command ends the stream with the output it printed", () =>
     Effect.scoped(
       Effect.gen(function* () {

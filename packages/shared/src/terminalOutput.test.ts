@@ -90,6 +90,19 @@ describe("appendTerminalOutput edge cases from review", () => {
     expect(state.truncated).toBe(true);
   });
 
+  it("reports truncation only when the shown text, colour codes included, passes the tail", () => {
+    // 20 coloured lines scrolled out, 64 more in the window, one partial line.
+    const lines = Array.from({ length: 84 }, (_, index) => `\u001b[32mline ${index}\u001b[0m\n`);
+    const whole = feed([lines.join(""), "tail"]);
+    const exact = whole.text.length;
+    const fits = feed([lines.join(""), "tail"], exact);
+    expect(fits.truncated).toBe(false);
+    expect(fits.text).toBe(whole.text);
+    const over = feed([lines.join(""), "tail"], exact - 1);
+    expect(over.truncated).toBe(true);
+    expect(over.text.length).toBeLessThan(exact);
+  });
+
   it("keeps the whole window within the tail when every line is long", () => {
     const long = `${"x".repeat(900)}\n`;
     const state = feed([long.repeat(64)], 4_096);
