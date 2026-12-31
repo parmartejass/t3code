@@ -91,13 +91,13 @@ transcript renderer moves to records.
 
 ## Editor model (web and desktop)
 
-`ComposerContextReferenceNode` (`apps/web/src/components/ComposerContextReferenceNode.tsx`) is
-the one inline Lexical node for every context kind. It stores `kind`, `contextId`, `label`, and a
-per-occurrence `referenceId`, and its text content is the canonical link. The prompt string carries
-payload identity and position, so rebuilding the editor restores equivalent chips; it does not
-preserve the editor-local occurrence ids. Old drafts that used the U+FFFC ordinal placeholder
-migrate on hydration: placeholders bind to the terminal contexts in array order, then any context
-the prompt does not mention is prepended as a link.
+`ComposerContextReferenceExtension` in
+[`ComposerPromptEditorTiptap.tsx`](../../apps/web/src/components/ComposerPromptEditorTiptap.tsx) is
+the one inline Tiptap atom node for every context kind. It stores `kind`, `contextId`, `label`, and
+`source`, the canonical link it writes back to the prompt. The prompt string carries payload
+identity and position, so rebuilding the editor restores equivalent chips. Old drafts that used
+the U+FFFC ordinal placeholder migrate on hydration: placeholders bind to the terminal contexts in
+array order, then any context the prompt does not mention is prepended as a link.
 
 Records stay in the draft store's typed arrays for now. The editor builds a `Map` keyed by
 `contextId` from them (`composerContextRecordsFromDraft`) and provides it through
@@ -171,10 +171,10 @@ remain only for files no chip references.
 Every copy path writes the canonical Markdown as `text/plain` and, when the selection holds
 chips, a structured fragment under `web application/x-t3-context-fragment+json`
 (`ComposerContextClipboardFragment`: version, source environment/thread/message, records; no
-bytes, no URLs). Composer copy and cut add it through a Lexical command listener; transcript
-selection copy adds it from an `onCopyCapture` on the user message body while chips re-emit their
-links through `data-markdown-copy`; the whole-message button writes both through `ClipboardItem`
-and falls back to plain text.
+bytes, no URLs). Composer copy and cut add it from the editor's `onCopyCapture` and
+`onCutCapture`; transcript selection copy adds it from an `onCopyCapture` on the user message body
+while chips re-emit their links through `data-markdown-copy`; the whole-message button writes both
+through `ClipboardItem` and falls back to plain text.
 
 On paste the composer decodes the fragment before the plain text. Records the draft does not
 already hold are imported: terminal excerpts and review comments as they are, preview
