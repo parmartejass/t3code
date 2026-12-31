@@ -16,7 +16,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -189,7 +189,10 @@ export function makeThreadShellReuse() {
       for (const [threadId, occurredAt] of lastOccurredAt) {
         if (changed.has(threadId) || !lastShells.has(threadId)) continue;
         const last = lastShells.get(threadId)!;
-        const shell = last === null ? null : { ...last, updatedAt: occurredAt };
+        // While catching up, the last read can already hold later events than
+        // this batch, so the row keeps whichever time is later.
+        const shell =
+          last === null ? null : { ...last, updatedAt: DateTime.max(last.updatedAt, occurredAt) };
         lastShells.set(threadId, shell);
         unchanged.set(threadId, shell);
       }

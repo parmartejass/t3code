@@ -493,6 +493,20 @@ describe("makeThreadShellReuse", () => {
     expect(reuse.unchanged([text("item", "other-run", 4), { threadId }]).has(threadId)).toBe(false);
   });
 
+  it("never moves updatedAt back when its last read saw events it has not streamed yet", () => {
+    const reuse = makeThreadShellReuse();
+    reuse.unchanged([text("item", "run", 1)]);
+    // Catching up: the read already counts a later event, at 5.
+    reuse.read(threadId, { ...shell, updatedAt: DateTime.makeUnsafe(5) });
+
+    expect(reuse.unchanged([text("item", "run", 3)]).get(threadId)?.updatedAt).toEqual(
+      DateTime.makeUnsafe(5),
+    );
+    expect(reuse.unchanged([text("item", "run", 7)]).get(threadId)?.updatedAt).toEqual(
+      DateTime.makeUnsafe(7),
+    );
+  });
+
   it("reads a thread whose row it has not read yet", () => {
     const reuse = makeThreadShellReuse();
     reuse.unchanged([text("item", "run", 1)]);
