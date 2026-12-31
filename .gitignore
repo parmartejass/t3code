@@ -9,8 +9,6 @@ apps/*/dist-exe
 infra/*/dist
 .astro
 packages/*/dist
-.env
-.env.local
 build/
 .logs/
 release/
@@ -38,9 +36,7 @@ apps/mobile/.android-cache/
 artifacts/app-store/screenshots/
 .github/pr-assets/
 native/**/target/
-node_modules/
 .alchemy/
-*.log
 .env*
 !.env.example
 
