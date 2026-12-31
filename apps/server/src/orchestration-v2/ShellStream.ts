@@ -16,6 +16,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import type * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -96,6 +97,13 @@ export const loadShellSnapshotParts = Effect.fn("ShellStream.loadShellSnapshotPa
   };
 });
 
+/** A streamed assistant or reasoning update: the item it writes, its run, and when. */
+interface ShellTextItem {
+  readonly id: string;
+  readonly runId: string | null;
+  readonly occurredAt: DateTime.Utc;
+}
+
 export type ShellApplicationEvent =
   | Pick<
       Extract<ApplicationStoredEvent, { readonly aggregateKind: "project" }>,
@@ -104,18 +112,94 @@ export type ShellApplicationEvent =
   | {
       readonly sequence: number;
       readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
+      readonly textItem?: ShellTextItem;
     };
+
+export function shellTextItem(
+  event: OrchestrationV2StoredEvent["event"],
+): ShellTextItem | undefined {
+  if (event.type !== "turn-item.updated") return undefined;
+  const item = event.payload;
+  return item.type === "assistant_message" || item.type === "reasoning"
+    ? { id: item.id, runId: item.runId, occurredAt: event.occurredAt }
+    : undefined;
+}
 
 /** Shell updates refetch an aggregate; drop transcript bodies before retaining an event. */
 export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellApplicationEvent {
-  return "aggregateKind" in stored
-    ? {
-        aggregateKind: stored.aggregateKind,
-        aggregateId: stored.aggregateId,
-        type: stored.type,
-        sequence: stored.sequence,
+  if ("aggregateKind" in stored) {
+    return {
+      aggregateKind: stored.aggregateKind,
+      aggregateId: stored.aggregateId,
+      type: stored.type,
+      sequence: stored.sequence,
+    };
+  }
+  const textItem = shellTextItem(stored.event);
+  return {
+    sequence: stored.sequence,
+    event: { threadId: stored.event.threadId },
+    ...(textItem === undefined ? {} : { textItem }),
+  };
+}
+
+const KNOWN_TEXT_ITEMS_LIMIT = 4_096;
+
+/**
+ * A shell row counts a thread's items and reads no assistant or reasoning item
+ * otherwise; every non-thread event sets the thread's updatedAt to when it
+ * occurred. Text streamed into an item this stream has already counted, in the
+ * same run, therefore leaves the row it read last except for updatedAt, and
+ * the stream builds the row from that instead of querying again: the query
+ * counts every item in the thread, and text arrives every 50 ms on every
+ * client's stream. ProjectionStore.test pins this equality. Projection rows
+ * are only deleted by a rebuild, which no live stream outlives.
+ */
+export function makeThreadShellReuse() {
+  type Shell = OrchestrationV2ThreadShell | null;
+  const knownTextItems = new Map<string, string | null>();
+  const lastShells = new Map<string, Shell>();
+  return {
+    /**
+     * The rows this batch leaves unchanged, built from the rows read before.
+     * Call once per batch, before reading the others, so that their reads
+     * count this batch's items.
+     */
+    unchanged(
+      events: ReadonlyArray<{ readonly threadId: string; readonly textItem?: ShellTextItem }>,
+    ): ReadonlyMap<string, Shell> {
+      const changed = new Set<string>();
+      const lastOccurredAt = new Map<string, DateTime.Utc>();
+      for (const { threadId, textItem } of events) {
+        if (
+          textItem === undefined ||
+          !knownTextItems.has(textItem.id) ||
+          knownTextItems.get(textItem.id) !== textItem.runId
+        ) {
+          changed.add(threadId);
+        } else {
+          lastOccurredAt.set(threadId, textItem.occurredAt);
+        }
       }
-    : { sequence: stored.sequence, event: { threadId: stored.event.threadId } };
+      if (knownTextItems.size > KNOWN_TEXT_ITEMS_LIMIT) knownTextItems.clear();
+      for (const { textItem } of events) {
+        if (textItem !== undefined) knownTextItems.set(textItem.id, textItem.runId);
+      }
+      const unchanged = new Map<string, Shell>();
+      for (const [threadId, occurredAt] of lastOccurredAt) {
+        if (changed.has(threadId) || !lastShells.has(threadId)) continue;
+        const last = lastShells.get(threadId)!;
+        const shell = last === null ? null : { ...last, updatedAt: occurredAt };
+        lastShells.set(threadId, shell);
+        unchanged.set(threadId, shell);
+      }
+      return unchanged;
+    },
+    read(threadId: string, shell: Shell): Shell {
+      lastShells.set(threadId, shell);
+      return shell;
+    },
+  };
 }
 
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(

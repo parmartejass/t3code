@@ -5644,3 +5644,136 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 });
+
+// ShellStream's makeThreadShellReuse builds the row for these updates instead of querying it.
+it.layer(layerTest)("thread shell under streamed text", (it) => {
+  it.effect("changes only updatedAt for text streamed into a counted item", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const createdAt = DateTime.makeUnsafe("2026-10-06T14:00:00.000Z");
+      const threadId = ThreadId.make("thread:streamed-text");
+      const runId = RunId.make("run:streamed-text");
+      yield* store.apply({
+        id: EventId.make("event:streamed-text:created"),
+        type: "thread.created",
+        threadId,
+        occurredAt: createdAt,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:streamed-text"),
+          title: "Streamed text",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt,
+          updatedAt: createdAt,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make("event:streamed-text:run"),
+        type: "run.created",
+        threadId,
+        occurredAt: createdAt,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:streamed-text:user"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: createdAt,
+          startedAt: createdAt,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      const base = {
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        status: "running" as const,
+        title: null,
+        streaming: true,
+        startedAt: createdAt,
+        completedAt: null,
+      };
+      const writeItems = (text: string, minutes: number, extra = false) =>
+        Effect.forEach(
+          [
+            {
+              ...base,
+              id: TurnItemId.make("item:streamed-text:reasoning"),
+              type: "reasoning" as const,
+              ordinal: 1,
+              text,
+              updatedAt: DateTime.add(createdAt, { minutes }),
+            },
+            {
+              ...base,
+              id: TurnItemId.make("item:streamed-text:answer"),
+              type: "assistant_message" as const,
+              messageId: MessageId.make("message:streamed-text:answer"),
+              ordinal: 2,
+              text,
+              updatedAt: DateTime.add(createdAt, { minutes }),
+            },
+            ...(extra
+              ? [
+                  {
+                    ...base,
+                    id: TurnItemId.make("item:streamed-text:second-answer"),
+                    type: "assistant_message" as const,
+                    messageId: MessageId.make("message:streamed-text:second-answer"),
+                    ordinal: 3,
+                    text,
+                    updatedAt: DateTime.add(createdAt, { minutes }),
+                  },
+                ]
+              : []),
+          ],
+          (payload, index) =>
+            store.apply({
+              id: EventId.make(`event:streamed-text:${minutes}:${index}`),
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: DateTime.add(createdAt, { minutes }),
+              payload,
+            }),
+        );
+
+      yield* writeItems("First", 1);
+      const counted = yield* store.getThreadShell(threadId);
+      yield* writeItems("First words, then many more", 2);
+      assert.deepEqual(yield* store.getThreadShell(threadId), {
+        ...counted!,
+        updatedAt: DateTime.add(createdAt, { minutes: 2 }),
+      });
+
+      yield* writeItems("First words, then many more", 3, true);
+      const withNewItem = yield* store.getThreadShell(threadId);
+      assert.strictEqual(withNewItem?.itemCount, (counted?.itemCount ?? 0) + 1);
+    }),
+  );
+});

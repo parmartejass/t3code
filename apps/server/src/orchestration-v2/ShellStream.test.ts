@@ -19,6 +19,7 @@ import {
   bufferShellLiveStream,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
+  makeThreadShellReuse,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemsFromInitialSnapshot,
   skipUnchangedThreadShells,
@@ -463,4 +464,38 @@ describe("skipUnchangedThreadShells", () => {
       expect(sent).toEqual([1, 2, 3]);
     }),
   );
+});
+
+describe("makeThreadShellReuse", () => {
+  const threadId = "thread-reuse";
+  const shell = { id: threadId, updatedAt: DateTime.makeUnsafe(0) } as OrchestrationV2ThreadShell;
+  const text = (id: string, runId: string | null, ms: number) => ({
+    threadId,
+    textItem: { id, runId, occurredAt: DateTime.makeUnsafe(ms) },
+  });
+
+  it("builds the row for text streamed into an item the stream already counted", () => {
+    const reuse = makeThreadShellReuse();
+    expect(reuse.unchanged([text("item", "run", 1)]).has(threadId)).toBe(false);
+    reuse.read(threadId, shell);
+
+    const unchanged = reuse.unchanged([text("item", "run", 2), text("item", "run", 3)]);
+    expect(unchanged.get(threadId)).toEqual({ ...shell, updatedAt: DateTime.makeUnsafe(3) });
+  });
+
+  it("reads again for a new item, a moved item, or any other event in the batch", () => {
+    const reuse = makeThreadShellReuse();
+    reuse.unchanged([text("item", "run", 1)]);
+    reuse.read(threadId, shell);
+
+    expect(reuse.unchanged([text("other", "run", 2)]).has(threadId)).toBe(false);
+    expect(reuse.unchanged([text("item", "other-run", 3)]).has(threadId)).toBe(false);
+    expect(reuse.unchanged([text("item", "other-run", 4), { threadId }]).has(threadId)).toBe(false);
+  });
+
+  it("reads a thread whose row it has not read yet", () => {
+    const reuse = makeThreadShellReuse();
+    reuse.unchanged([text("item", "run", 1)]);
+    expect(reuse.unchanged([text("item", "run", 2)]).has(threadId)).toBe(false);
+  });
 });

@@ -124,11 +124,13 @@ import {
   bufferShellLiveStream,
   coalesceShellApplicationEvents,
   coalesceStoredThreadEvents,
+  makeThreadShellReuse,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
   loadShellSnapshotParts,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
+  shellTextItem,
   shellStreamItemsFromInitialSnapshot,
   shellStreamItemsFromResumeSnapshot,
   skipUnchangedThreadShells,
@@ -1023,7 +1025,20 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
     const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems")(function* (
       events: ReadonlyArray<ShellApplicationEvent>,
+      reuse: ReturnType<typeof makeThreadShellReuse>,
     ) {
+      const unchanged = reuse.unchanged(
+        events.flatMap((stored) =>
+          "aggregateKind" in stored
+            ? []
+            : [
+                {
+                  threadId: stored.event.threadId,
+                  ...(stored.textItem === undefined ? {} : { textItem: stored.textItem }),
+                },
+              ],
+        ),
+      );
       return yield* Effect.forEach(
         coalesceShellApplicationEvents(events),
         (stored) =>
@@ -1031,7 +1046,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             if ("aggregateKind" in stored) {
               return yield* projectItem(stored);
             }
-            const shell = yield* threadManagement.getThreadShell(stored.event.threadId);
+            const threadId = stored.event.threadId;
+            const shell = unchanged.has(threadId)
+              ? unchanged.get(threadId)!
+              : reuse.read(threadId, yield* threadManagement.getThreadShell(threadId));
             return shellStreamItemFromThreadShell({ stored, shell });
           }),
         { concurrency: 8 },
@@ -1039,12 +1057,15 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     });
 
     const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
-      stream.pipe(
-        Stream.groupedWithin(512, Duration.millis(50)),
-        Stream.mapEffect((events) => projectShellItems(Array.from(events))),
-        Stream.flatMap(Stream.fromIterable),
-        skipUnchangedThreadShells,
-      );
+      Stream.suspend(() => {
+        const reuse = makeThreadShellReuse();
+        return stream.pipe(
+          Stream.groupedWithin(512, Duration.millis(50)),
+          Stream.mapEffect((events) => projectShellItems(Array.from(events), reuse)),
+          Stream.flatMap(Stream.fromIterable),
+          skipUnchangedThreadShells,
+        );
+      });
 
     const liveFrom = (afterSequence: number) =>
       bufferShellLiveStream(
@@ -1765,24 +1786,40 @@ export const layerWsRpc = (
         "ws.orchestrationV2.subscribeArchivedShell",
       )(function* () {
         const snapshot = yield* getOrchestrationV2ArchivedShellSnapshot;
+        const reuse = makeThreadShellReuse();
         const live = threadManagement
           .streamStoredEventsFrom({ afterSequence: snapshot.snapshotSequence })
           .pipe(
             Stream.groupedWithin(512, Duration.millis(50)),
-            Stream.mapEffect((events) =>
-              Effect.forEach(
+            Stream.mapEffect((events) => {
+              const unchanged = reuse.unchanged(
+                Array.from(events, (stored) => {
+                  const textItem = shellTextItem(stored.event);
+                  return {
+                    threadId: stored.event.threadId,
+                    ...(textItem === undefined ? {} : { textItem }),
+                  };
+                }),
+              );
+              return Effect.forEach(
                 coalesceStoredThreadEvents(Array.from(events)),
-                (stored) =>
-                  threadManagement
-                    .getThreadShell(stored.event.threadId)
-                    .pipe(
-                      Effect.map((shell) =>
-                        archivedShellStreamItemFromThreadShell({ stored, shell }),
-                      ),
+                (stored) => {
+                  const threadId = stored.event.threadId;
+                  return (
+                    unchanged.has(threadId)
+                      ? Effect.succeed(unchanged.get(threadId)!)
+                      : threadManagement
+                          .getThreadShell(threadId)
+                          .pipe(Effect.map((shell) => reuse.read(threadId, shell)))
+                  ).pipe(
+                    Effect.map((shell) =>
+                      archivedShellStreamItemFromThreadShell({ stored, shell }),
                     ),
+                  );
+                },
                 { concurrency: 8 },
-              ),
-            ),
+              );
+            }),
             Stream.flatMap(Stream.fromIterable),
             Stream.filterMap((item) => (item === null ? Result.failVoid : Result.succeed(item))),
             (stream) => bufferLiveStream(stream),
