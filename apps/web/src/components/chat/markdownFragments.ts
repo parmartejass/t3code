@@ -1,5 +1,6 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 
+import { headingIdsBefore, type HeadingIdScope } from "../../markdown-streaming-blocks";
 import { hastPlainTextDeep } from "./markdownHast.logic";
 
 const SANITIZED_FRAGMENT_PREFIX = "user-content-";
@@ -80,12 +81,16 @@ function githubHeadingSlug(text: string): string {
  * Like the sanitizer's ids, they carry the `user-content-` prefix so they cannot clobber app
  * element ids; fragment lookup strips it.
  */
-export function rehypeHeadingIds() {
+export function rehypeHeadingIds(options?: { readonly scope?: HeadingIdScope }) {
   return (tree: HeadingHastNode) => {
-    const taken = new Set<string>();
+    const taken = headingIdsBefore(options?.scope);
+    const own = new Set<string>();
     const collect = (node: HeadingHastNode) => {
       const id = node.properties?.id;
-      if (typeof id === "string") taken.add(id);
+      if (typeof id === "string") {
+        taken.add(id);
+        own.add(id);
+      }
       node.children?.forEach(collect);
     };
     collect(tree);
@@ -102,6 +107,7 @@ export function rehypeHeadingIds() {
           }
           nextSuffix.set(slug, count);
           taken.add(id);
+          own.add(id);
           node.properties = { ...node.properties, id };
         }
         return;
@@ -109,5 +115,9 @@ export function rehypeHeadingIds() {
       node.children?.forEach(visit);
     };
     visit(tree);
+    if (options?.scope) {
+      options.scope.assigned.clear();
+      for (const id of own) options.scope.assigned.add(id);
+    }
   };
 }

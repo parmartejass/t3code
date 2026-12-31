@@ -66,6 +66,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import React, {
+  Fragment,
   Suspense,
   type ComponentProps,
   type ClipboardEvent as ReactClipboardEvent,
@@ -82,7 +83,11 @@ import type {
   Options as ReactMarkdownOptions,
 } from "react-markdown";
 import ReactMarkdown from "react-markdown";
-import { createIncrementalMarkdownPlugin } from "../markdown-incremental";
+import {
+  createStreamingMarkdownBlocks,
+  type HeadingIdScope,
+  type MarkdownBlock,
+} from "../markdown-streaming-blocks";
 import { defaultUrlTransform } from "react-markdown";
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
@@ -381,17 +386,145 @@ function normalizeMarkdownLinkHrefKey(href: string): string {
     : rewrittenHref;
 }
 
-// Heading ids are added after sanitizing, which would prefix them a second time.
-const CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS = [
-  ...CHAT_MARKDOWN_REHYPE_PLUGINS,
-  rehypeHeadingIds,
-  rehypeTextDirection,
-] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
+type RemarkPlugins = NonNullable<ReactMarkdownOptions["remarkPlugins"]>;
 
-const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
-  rehypeHeadingIds,
-  rehypeTextDirection,
-] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
+const REMARK_MATH: RemarkPlugins[number] = [remarkMath, { singleDollarTextMath: true }];
+const CHAT_MARKDOWN_REMARK_PLUGIN_LISTS = {
+  plain: CHAT_MARKDOWN_REMARK_PLUGINS,
+  breaks: CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
+  mathPlain: [REMARK_MATH, ...CHAT_MARKDOWN_REMARK_PLUGINS],
+  mathBreaks: [REMARK_MATH, ...CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS],
+} satisfies Record<string, RemarkPlugins>;
+
+/** The same list for the same settings: streamed blocks are parsed and kept per list. */
+function chatMarkdownRemarkPlugins(
+  mathEnabled: boolean,
+  lineBreaks: boolean,
+  extraRemarkPlugins: RemarkPlugins,
+): RemarkPlugins {
+  const base =
+    CHAT_MARKDOWN_REMARK_PLUGIN_LISTS[
+      mathEnabled ? (lineBreaks ? "mathBreaks" : "mathPlain") : lineBreaks ? "breaks" : "plain"
+    ];
+  return extraRemarkPlugins.length === 0 ? base : [...base, ...extraRemarkPlugins];
+}
+
+type RehypePlugins = NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
+
+const rehypePluginsByScope = new WeakMap<
+  HeadingIdScope,
+  { readonly raw: RehypePlugins; readonly literal: RehypePlugins }
+>();
+
+// Heading ids are added after sanitizing, which would prefix them a second time.
+// One list per block, so a frozen block's props stay equal across updates.
+function chatMarkdownRehypePlugins(scope: HeadingIdScope, parseRawHtml: boolean): RehypePlugins {
+  let plugins = rehypePluginsByScope.get(scope);
+  if (plugins === undefined) {
+    const headingIds: RehypePlugins[number] = [rehypeHeadingIds, { scope }];
+    plugins = {
+      raw: [...CHAT_MARKDOWN_REHYPE_PLUGINS, headingIds, rehypeTextDirection],
+      literal: [headingIds, rehypeTextDirection],
+    };
+    rehypePluginsByScope.set(scope, plugins);
+  }
+  return parseRawHtml ? plugins.raw : plugins.literal;
+}
+
+type MarkdownFileLinkMetaByHref = Map<
+  string,
+  NonNullable<ReturnType<typeof resolveMarkdownFileLinkMeta>>
+>;
+
+interface MarkdownFileLinks {
+  readonly byHref: MarkdownFileLinkMetaByHref;
+  readonly byInlineCode: Map<string, MarkdownFileLinkMeta>;
+  readonly parentSuffixByPath: Map<string, string>;
+}
+
+function sameEntries<K, V>(left: ReadonlyMap<K, V>, right: ReadonlyMap<K, V>): boolean {
+  if (left.size !== right.size) return false;
+  for (const [key, value] of right) if (left.get(key) !== value) return false;
+  return true;
+}
+
+/**
+ * The file links of a message, in document order. Links and code spans do not
+ * cross blocks, so each block is scanned once; the result keeps its identity
+ * while unchanged, so the renderers of frozen blocks do not re-render.
+ */
+function createMarkdownFileLinks() {
+  const scanned = new WeakMap<
+    MarkdownBlock,
+    { readonly hrefs: ReadonlyArray<string>; readonly spans: ReadonlyArray<string> }
+  >();
+  let base: string | undefined;
+  let hrefMeta = new Map<string, ReturnType<typeof resolveMarkdownFileLinkMeta>>();
+  let spanMeta = new Map<string, ReturnType<typeof resolveInlineCodeFileLinkMeta>>();
+  let previous: MarkdownFileLinks | undefined;
+  return (
+    blocks: ReadonlyArray<MarkdownBlock>,
+    cwd: string | undefined,
+    imageBaseDir: string | undefined,
+  ): MarkdownFileLinks => {
+    const key = `${cwd ?? ""}\u0000${imageBaseDir ?? ""}`;
+    if (key !== base) {
+      base = key;
+      hrefMeta = new Map();
+      spanMeta = new Map();
+      previous = undefined;
+    }
+    const byHref: MarkdownFileLinkMetaByHref = new Map();
+    const byInlineCode = new Map<string, MarkdownFileLinkMeta>();
+    for (const block of blocks) {
+      let lists = scanned.get(block);
+      if (lists === undefined) {
+        lists = {
+          hrefs: extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(block.text)),
+          spans: extractInlineCodeSpans(block.text),
+        };
+        scanned.set(block, lists);
+      }
+      for (const href of lists.hrefs) {
+        if (parseComposerContextHref(href)) continue;
+        const normalizedHref = normalizeMarkdownLinkHrefKey(href);
+        if (byHref.has(normalizedHref)) continue;
+        if (!hrefMeta.has(normalizedHref)) {
+          hrefMeta.set(
+            normalizedHref,
+            resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd),
+          );
+        }
+        const meta = hrefMeta.get(normalizedHref);
+        if (meta) byHref.set(normalizedHref, meta);
+      }
+      for (const span of lists.spans) {
+        if (byInlineCode.has(span)) continue;
+        if (!spanMeta.has(span)) {
+          spanMeta.set(span, resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd));
+        }
+        const meta = spanMeta.get(span);
+        if (meta) byInlineCode.set(span, meta);
+      }
+    }
+    if (
+      previous !== undefined &&
+      sameEntries(previous.byHref, byHref) &&
+      sameEntries(previous.byInlineCode, byInlineCode)
+    ) {
+      return previous;
+    }
+    previous = {
+      byHref,
+      byInlineCode,
+      parentSuffixByPath: buildFileLinkParentSuffixByPath([
+        ...[...byHref.values()].map((meta) => meta.filePath),
+        ...[...byInlineCode.values()].map((meta) => meta.filePath),
+      ]),
+    };
+    return previous;
+  };
+}
 
 const NO_MARKDOWN_EDITORS: ReadonlyArray<EditorId> = [];
 
@@ -437,6 +570,8 @@ const markdownServerConfigFieldsAtom = Atom.family((environmentId: EnvironmentId
 function useChatMarkdownState({
   text,
   inline = false,
+  lineBreaks = false,
+  extraRemarkPlugins = EMPTY_REMARK_PLUGINS,
   cwd,
   threadRef,
   pullRequestPanelRef,
@@ -607,40 +742,25 @@ function useChatMarkdownState({
     });
   };
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
-  const markdownFileLinkMetaByHref = (() => {
-    const metaByHref = new Map<
-      string,
-      NonNullable<ReturnType<typeof resolveMarkdownFileLinkMeta>>
-    >();
-    for (const href of extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(text))) {
-      if (parseComposerContextHref(href)) continue;
-      const normalizedHref = normalizeMarkdownLinkHrefKey(href);
-      if (metaByHref.has(normalizedHref)) continue;
-      const meta = resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd);
-      if (meta) {
-        metaByHref.set(normalizedHref, meta);
-      }
-    }
-    return metaByHref;
-  })();
-  const inlineCodeFileLinkMetaByText = (() => {
-    const metaByText = new Map<string, MarkdownFileLinkMeta>();
-    for (const span of extractInlineCodeSpans(text)) {
-      if (metaByText.has(span)) continue;
-      const meta = resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd);
-      if (meta) {
-        metaByText.set(span, meta);
-      }
-    }
-    return metaByText;
-  })();
-  const fileLinkParentSuffixByPath = (() => {
-    const filePaths = [
-      ...[...markdownFileLinkMetaByHref.values()].map((meta) => meta.filePath),
-      ...[...inlineCodeFileLinkMetaByText.values()].map((meta) => meta.filePath),
-    ];
-    return buildFileLinkParentSuffixByPath(filePaths);
-  })();
+  const mathEnabled = useClientSettings((settings) => settings.mathRenderingEnabled);
+  const remarkPlugins = chatMarkdownRemarkPlugins(mathEnabled, lineBreaks, extraRemarkPlugins);
+  // Once a message has streamed it keeps its blocks, so finishing does not
+  // remount what is already on screen. Extra syntax plugins may read the whole
+  // document, and task toggles report offsets into it.
+  const [streamed, setStreamed] = useState(isStreaming);
+  if (isStreaming && !streamed) setStreamed(true);
+  const [streamingBlocks] = useState(createStreamingMarkdownBlocks);
+  const blocks = streamingBlocks(
+    text,
+    remarkPlugins,
+    streamed && !inline && extraRemarkPlugins.length === 0 && onTaskListChange === undefined,
+  );
+  const [fileLinks] = useState(createMarkdownFileLinks);
+  const {
+    byHref: markdownFileLinkMetaByHref,
+    byInlineCode: inlineCodeFileLinkMetaByText,
+    parentSuffixByPath: fileLinkParentSuffixByPath,
+  } = fileLinks(blocks, cwd, imageBaseDir);
   const markdownUrlTransform = (href: string) => {
     if (parseAssistantCitationHref(href)) return href;
     if (parseComposerContextHref(href)) return href;
@@ -669,7 +789,6 @@ function useChatMarkdownState({
   // synchronously whether to intercept its `_blank`, and a subscription is what
   // makes a persisted "app" apply once settings hydrate after launch.
   const linkTargetPreference = useClientSettings((settings) => settings.browserLinkTarget);
-  const mathEnabled = useClientSettings((settings) => settings.mathRenderingEnabled);
   const resolveThreadPullRequest = (
     href: string,
   ): (ThreadPullRequestKey & { readonly url: string }) | null => {
@@ -916,10 +1035,12 @@ function useChatMarkdownState({
     updateThreadPullRequestLink,
   };
   return {
+    blocks,
     componentState,
     handleCopy,
     markdownRef,
     markdownUrlTransform,
+    remarkPlugins,
     localMediaPreview,
     closeLocalMediaPreview,
   };
@@ -1561,45 +1682,49 @@ const CHAT_MARKDOWN_COMPONENTS = {
   },
 } satisfies Components;
 
-function ChatMarkdown({
-  text,
-  className,
-  inline = false,
-  lineBreaks = false,
-  parseRawHtml = true,
-  extraRemarkPlugins = EMPTY_REMARK_PLUGINS,
-  ...props
-}: ChatMarkdownProps) {
+const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: {
+  text: string;
+  remarkPlugins: RemarkPlugins;
+  rehypePlugins: RehypePlugins;
+  urlTransform: NonNullable<ReactMarkdownOptions["urlTransform"]>;
+}) {
+  return (
+    <ChatMarkdownTextContext value={props.text}>
+      <ReactMarkdown
+        remarkPlugins={props.remarkPlugins}
+        rehypePlugins={props.rehypePlugins}
+        skipHtml={false}
+        components={CHAT_MARKDOWN_COMPONENTS}
+        urlTransform={props.urlTransform}
+      >
+        {props.text}
+      </ReactMarkdown>
+    </ChatMarkdownTextContext>
+  );
+});
+
+function ChatMarkdown({ className, parseRawHtml = true, ...props }: ChatMarkdownProps) {
   const {
+    blocks,
     componentState,
     handleCopy,
     markdownRef,
     markdownUrlTransform,
+    remarkPlugins,
     localMediaPreview,
     closeLocalMediaPreview,
-  } = useChatMarkdownState({ text, inline, ...props });
-  const incrementalParsing =
-    props.isStreaming === true &&
-    extraRemarkPlugins.length === 0 &&
-    /(?:^|\n) {0,3}(?:`{3}|~{3})/.test(text);
-  const Root = inline ? "span" : "div";
+  } = useChatMarkdownState(props);
+  const Root = props.inline ? "span" : "div";
   const bindMarkdownRef = (node: HTMLElement | null) => {
     markdownRef.current = node;
   };
-  const remarkPlugins = [
-    ...(lineBreaks ? CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : CHAT_MARKDOWN_REMARK_PLUGINS),
-    ...extraRemarkPlugins,
-    ...(incrementalParsing ? [createIncrementalMarkdownPlugin()] : []),
-  ];
-  if (componentState.mathEnabled)
-    remarkPlugins.unshift([remarkMath, { singleDollarTextMath: true }]);
 
   return (
     <Root
       ref={bindMarkdownRef}
       className={cn(
         "chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word]",
-        !inline &&
+        !props.inline &&
           "text-sm leading-relaxed text-foreground/[calc(80%+var(--appearance-contrast-boost)/5)]",
         className,
       )}
@@ -1607,21 +1732,18 @@ function ChatMarkdown({
       onCopy={handleCopy}
     >
       <ChatMarkdownRendererContext value={componentState}>
-        <ChatMarkdownTextContext value={text}>
-          <ReactMarkdown
-            remarkPlugins={remarkPlugins}
-            rehypePlugins={
-              parseRawHtml
-                ? CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS
-                : CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS
-            }
-            skipHtml={false}
-            components={CHAT_MARKDOWN_COMPONENTS}
-            urlTransform={markdownUrlTransform}
-          >
-            {text}
-          </ReactMarkdown>
-        </ChatMarkdownTextContext>
+        {blocks.map((block, index) => (
+          // A whole document has a line feed between its top-level blocks.
+          <Fragment key={block.start}>
+            {index > 0 ? "\n" : null}
+            <ChatMarkdownBlock
+              text={block.text}
+              remarkPlugins={remarkPlugins}
+              rehypePlugins={chatMarkdownRehypePlugins(block.headingIds, parseRawHtml)}
+              urlTransform={markdownUrlTransform}
+            />
+          </Fragment>
+        ))}
       </ChatMarkdownRendererContext>
       {localMediaPreview ? (
         <ExpandedImageDialog preview={localMediaPreview} onClose={closeLocalMediaPreview} />
