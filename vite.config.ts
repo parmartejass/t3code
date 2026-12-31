@@ -369,6 +369,10 @@ export default defineConfig({
       },
       {
         files: ["apps/web/src/**"],
+        rules: { "t3code/no-per-frame-animation": "error" },
+      },
+      {
+        files: ["apps/web/src/**"],
         rules: { "shadcn/no-raw-colors": "error" },
       },
       {
